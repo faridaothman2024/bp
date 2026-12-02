@@ -141,6 +141,7 @@ tr.ed td{background:#fffdf5}
     <div id="gdState" class="gdst">Tidak disambung</div>
     <button class="gdb" id="gdSambung" onclick="gdSambung()">Sambung Google Drive</button>
     <button class="gdb" id="gdSimpan" onclick="gdSimpan()" style="display:none">Simpan ke Drive</button>
+    <div class="gdm" id="gdFolderTxt" style="display:none">Folder: 📁 PELAN STRATEGIK</div>
     <button class="gdb lite" id="gdMuat" onclick="gdMuat()" style="display:none">Muat dari Drive</button>
     <button class="gdb lite" id="gdPutus" onclick="gdPutus()" style="display:none">Putuskan sambungan</button>
     <div id="gdMasa" class="gdm"></div>
@@ -863,6 +864,7 @@ function bukaFail(inp) {
    ======================================================== */
 const GOOGLE_CLIENT_ID = "503113691530-4ol65mk13a113mujs6orjm24b9i7ds5c.apps.googleusercontent.com";
 const GD_NAMA_FAIL = "data_pencapaian_pelan_strategik.json";
+const GD_NAMA_FOLDER = "PELAN STRATEGIK";
 const GD_SKOP = "https://www.googleapis.com/auth/drive.file";
 let gdToken = null, gdTamat = 0, gdKlien = null, gdTunggu = null;
 const gdAda = () => GOOGLE_CLIENT_ID && !GOOGLE_CLIENT_ID.startsWith("TAMPAL");
@@ -873,7 +875,7 @@ function gdStatus(teks, jenis) {
   $("gdState").textContent = teks || (on ? "Disambung" : "Tidak disambung");
   $("gdState").className = "gdst " + (jenis || (on ? "ok" : ""));
   $("gdSambung").style.display = on ? "none" : "";
-  ["gdSimpan", "gdMuat", "gdPutus"].forEach(id => $(id).style.display = on ? "" : "none");
+  ["gdSimpan", "gdMuat", "gdPutus", "gdFolderTxt"].forEach(id => $(id).style.display = on ? "" : "none");
   const m = localStorage.getItem("gd_masa");
   $("gdMasa").textContent = on && m ? "Disimpan ke Drive: " + new Date(m).toLocaleString("ms-MY") : "";
 }
@@ -898,15 +900,40 @@ async function gdFetch(url, opt = {}) {
   const tk = await gdToken_();
   const r = await fetch(url, { ...opt, headers: { ...(opt.headers || {}), Authorization: "Bearer " + tk } });
   if (r.status === 401) { gdToken = null; throw new Error("Sesi Google tamat. Sila cuba sekali lagi."); }
-  if (!r.ok) throw new Error("Ralat Google Drive (" + r.status + ")");
+  if (!r.ok) {
+    let t = ""; try { t = await r.text(); } catch {}
+    if (r.status === 403 && /accessNotConfigured|SERVICE_DISABLED|has not been used|is disabled/i.test(t))
+      throw new Error("Google Drive API belum diaktifkan dalam projek Google Cloud. Buka console.cloud.google.com > APIs & Services > Library > Google Drive API > Enable, tunggu 2-5 minit, kemudian cuba lagi.");
+    if (r.status === 403 && /insufficient|scope/i.test(t))
+      throw new Error("Kebenaran Google Drive tidak diberikan. Tekan 'Putuskan sambungan', kemudian sambung semula dan tandakan kebenaran Google Drive.");
+    throw new Error("Ralat Google Drive (" + r.status + ")");
+  }
   return r;
 }
 
+/* Cari atau cipta folder "PELAN STRATEGIK" di My Drive */
+async function gdFolder() {
+  const q = encodeURIComponent(`name='${GD_NAMA_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+  const d = await (await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=createdTime&fields=files(id)`)).json();
+  if (d.files && d.files[0]) return d.files[0].id;
+  const r = await gdFetch("https://www.googleapis.com/drive/v3/files?fields=id", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: GD_NAMA_FOLDER, mimeType: "application/vnd.google-apps.folder" }) });
+  return (await r.json()).id;
+}
+
+/* Cari fail data; jika berada di luar folder, pindahkan ke dalam folder */
 async function gdCariFail() {
+  const folder = await gdFolder();
   const q = encodeURIComponent(`name='${GD_NAMA_FAIL}' and trashed=false`);
-  const r = await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=modifiedTime desc&fields=files(id,modifiedTime)`);
-  const d = await r.json();
-  return d.files && d.files[0] ? d.files[0] : null;
+  const d = await (await gdFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=modifiedTime desc&fields=files(id,modifiedTime,parents)`)).json();
+  const f = d.files && d.files[0] ? d.files[0] : null;
+  if (f && !(f.parents || []).includes(folder)) {
+    const buang = (f.parents || []).join(",");
+    await gdFetch(`https://www.googleapis.com/drive/v3/files/${f.id}?addParents=${folder}${buang ? "&removeParents=" + buang : ""}&fields=id`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: "{}" });
+  }
+  return f ? { ...f, folder } : { folder };
 }
 
 async function gdSambung() {
@@ -915,7 +942,7 @@ async function gdSambung() {
     await gdToken_();
     localStorage.setItem("gd_sambung", "1");
     gdStatus();
-    const f = await gdCariFail();
+    const c = await gdCariFail(); const f = c.id ? c : null;
     if (f && confirm("Data sedia ada ditemui dalam Google Drive (" + new Date(f.modifiedTime).toLocaleString("ms-MY") + ").\n\nOK = Muat data dari Drive ke aplikasi ini\nCancel = Kekalkan data dalam pelayar ini")) await gdMuat(true);
     else if (!f) await gdSimpan();
     toast("Google Drive telah disambung.");
@@ -928,19 +955,19 @@ async function gdSimpan(senyap) {
     gdStatus("Menyimpan ke Drive…", "busy");
     const isi = JSON.stringify(DB, null, 2);
     const f = await gdCariFail();
-    if (f) {
+    if (f.id) {
       await gdFetch(`https://www.googleapis.com/upload/drive/v3/files/${f.id}?uploadType=media`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: isi });
     } else {
       const sempadan = "sempadan" + Date.now();
-      const badan = `--${sempadan}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: GD_NAMA_FAIL, mimeType: "application/json" })}\r\n--${sempadan}\r\nContent-Type: application/json\r\n\r\n${isi}\r\n--${sempadan}--`;
+      const badan = `--${sempadan}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: GD_NAMA_FAIL, mimeType: "application/json", parents: [f.folder] })}\r\n--${sempadan}\r\nContent-Type: application/json\r\n\r\n${isi}\r\n--${sempadan}--`;
       await gdFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", { method: "POST", headers: { "Content-Type": "multipart/related; boundary=" + sempadan }, body: badan });
     }
     localStorage.setItem("gd_masa", new Date().toISOString());
     gdStatus();
-    if (!senyap) toast("Data telah disimpan ke Google Drive.");
+    if (!senyap) toast("Data telah disimpan ke folder PELAN STRATEGIK di Google Drive.");
   } catch (e) {
     gdStatus("Gagal simpan ke Drive", "err");
-    if (e !== "tiada-client-id" && e !== "gis") toast("Gagal simpan ke Google Drive: " + (e.message || e));
+    if (e !== "tiada-client-id" && e !== "gis") alert("Gagal simpan ke Google Drive.\n\n" + (e.message || e));
   }
 }
 
@@ -949,7 +976,7 @@ async function gdMuat(terusTanpaTanya) {
   try {
     gdStatus("Memuat dari Drive…", "busy");
     const f = await gdCariFail();
-    if (!f) { gdStatus(); return alert("Tiada data aplikasi ini dalam Google Drive lagi. Tekan 'Simpan ke Drive' dahulu."); }
+    if (!f.id) { gdStatus(); return alert("Tiada data aplikasi ini dalam Google Drive lagi. Tekan 'Simpan ke Drive' dahulu."); }
     if (!terusTanpaTanya && !confirm("Muat data dari Google Drive (" + new Date(f.modifiedTime).toLocaleString("ms-MY") + ")?\nData dalam pelayar ini akan diganti.")) { gdStatus(); return; }
     const d = await (await gdFetch(`https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`)).json();
     if (!d || d.versi !== 2 || !d.tahun) throw new Error("Fail dalam Drive tidak sah.");
